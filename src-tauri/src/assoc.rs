@@ -46,6 +46,25 @@ mod platform {
 
     const APP_KEY: &str = "Software\\Classes\\Applications\\Previu.exe";
     const CAPS_KEY: &str = "Software\\Previu\\Capabilities";
+    /// Value under [`CAPS_KEY`] naming the build that wrote the entries.
+    const STAMP_VALUE: &str = "RegisteredBy";
+
+    fn stamp(exe: &str) -> String {
+        format!("{} {exe}", env!("CARGO_PKG_VERSION"))
+    }
+
+    /// True when the entries exist but another version or location wrote them.
+    pub fn is_stale() -> bool {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let written = hkcu
+            .open_subkey(CAPS_KEY)
+            .and_then(|key| key.get_value::<String, _>(STAMP_VALUE));
+        hkcu.open_subkey(APP_KEY).is_ok()
+            && written.ok() != Some(stamp(&exe.to_string_lossy()))
+    }
 
     fn open_command(exe: &str) -> String {
         format!("\"{exe}\" \"%1\"")
@@ -149,6 +168,8 @@ mod platform {
         registered
             .set_value("Previu", &CAPS_KEY)
             .map_err(fail)?;
+        // Last, so an attempt that failed halfway is repeated on the next launch.
+        caps.set_value(STAMP_VALUE, &stamp(&exe)).map_err(fail)?;
 
         // Tell Explorer that file associations changed so it reloads the icons.
         // `SHCNE_ASSOCCHANGED` is a u32 constant but the exported function takes
@@ -217,6 +238,10 @@ mod platform {
         Err("file association setup is only implemented for Windows".into())
     }
 
+    pub fn is_stale() -> bool {
+        false
+    }
+
     pub fn status() -> AssocStatus {
         AssocStatus {
             registered: false,
@@ -230,4 +255,4 @@ mod platform {
     }
 }
 
-pub use platform::{open_default_apps, register, status};
+pub use platform::{is_stale, open_default_apps, register, status};

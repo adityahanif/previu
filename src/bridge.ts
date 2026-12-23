@@ -130,6 +130,12 @@ export const bridge = {
     return listen<string>("previu:open-file", (event) => callback(event.payload));
   },
 
+  /** Fired when closing the window hid it and left the app running. */
+  async onHidden(callback: () => void): Promise<() => void> {
+    if (!isNative) return () => {};
+    return listen("previu:hidden", callback);
+  },
+
   /** Reports dropped paths, and whether a drag is currently hovering the window. */
   async onDrop(handlers: {
     onDrop: (paths: string[]) => void;

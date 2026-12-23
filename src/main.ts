@@ -130,11 +130,33 @@ async function adopt(opened: Opened): Promise<void> {
 }
 
 async function openPath(path: string): Promise<void> {
+  // Set before asking the host, so "Nothing open" does not flash meanwhile.
+  setState({ loading: true }, "loading");
   try {
     await adopt(await bridge.openDocument(path));
   } catch (error) {
     fail(error);
+    setState({ loading: false }, "loading");
   }
+}
+
+/**
+ * Lets go of the document when the window is hidden. The app stays running to
+ * open the next file quickly, and that next file should find a fresh window.
+ */
+async function unload(): Promise<void> {
+  closeFind();
+  viewer.close();
+  clearPrint();
+  dimensions = null;
+  message = null;
+  setState(
+    { siblings: [], index: 0, folder: null, view: initialView(), loading: false, error: null },
+    "document",
+  );
+  setState({ sidebarOpen: false }, "sidebar");
+  void bridge.setTitle("Previu");
+  await setPresentation(false);
 }
 
 async function openFile(): Promise<void> {
@@ -166,8 +188,10 @@ async function show(doc: Doc): Promise<void> {
   dimensions = null;
   message = null;
 
+  let current = true;
   try {
-    await viewer.open(doc);
+    current = await viewer.open(doc);
+    if (!current) return;
     viewer.watchPageChanges((page) => {
       const state = getState();
       setState(
@@ -188,7 +212,8 @@ async function show(doc: Doc): Promise<void> {
   } catch (error) {
     fail(error);
   } finally {
-    setState({ loading: false }, "loading");
+    // An overtaken open leaves the state to whichever one overtook it.
+    if (current) setState({ loading: false }, "loading");
   }
 }
 
@@ -563,13 +588,17 @@ let printing = false;
  * close, so the previous print's pages live until the next print replaces them.
  */
 let printUrls: string[] = [];
+function clearPrint(): void {
+  document.getElementById("print-root")?.remove();
+  for (const url of printUrls) URL.revokeObjectURL(url);
+  printUrls = [];
+}
+
 async function printDoc(): Promise<void> {
   const doc = currentDoc();
   if (!doc || printing) return;
   printing = true;
-  document.getElementById("print-root")?.remove();
-  for (const url of printUrls) URL.revokeObjectURL(url);
-  printUrls = [];
+  clearPrint();
   try {
     if (doc.kind === "pdf") {
       if (!viewer.pdf) return;
@@ -766,7 +795,9 @@ document.addEventListener("fullscreenchange", () => void syncPresentation());
 // --- startup -------------------------------------------------------------
 
 async function start(): Promise<void> {
-  await bridge.onDrop({
+  // Neither has to be ready before the first document, so nothing waits for them.
+  void bridge.onHidden(() => void unload());
+  void bridge.onDrop({
     onDrop: (paths) => {
       const first = paths[0];
       if (first) void openPath(first);
@@ -779,8 +810,13 @@ async function start(): Promise<void> {
   await bridge.onOpenFile((path) => void openPath(path));
 
   const pending = await bridge.takePendingOpen();
-  if (pending) await openPath(pending);
-  else applyView(getState().view);
+  if (pending) {
+    await openPath(pending);
+  } else {
+    applyView(getState().view);
+    // Idle, most likely started in the background: get the PDF code ready.
+    void import("./viewer/pdf");
+  }
 
   if (bridge.isNative && !currentDoc()) {
     const info = await bridge.appInfo();

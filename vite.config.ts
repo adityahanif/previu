@@ -28,16 +28,8 @@ export default defineConfig(() => ({
     },
   },
   build: {
+    // pdf.js lands in its own chunk through the dynamic import in `src/viewer`.
+    // Naming it in `manualChunks` made the entry depend on it, for images too.
     target: "chrome120",
-    // pdf.js is large and only the PDF path needs it, so it gets its own chunk
-    // and the image-only path stays cheap to load.
-    rollupOptions: {
-      output: {
-        manualChunks(id: string) {
-          if (id.includes("pdfjs-dist")) return "pdfjs";
-          return undefined;
-        },
-      },
-    },
   },
 }));

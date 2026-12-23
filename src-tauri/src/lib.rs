@@ -1,6 +1,8 @@
 mod assoc;
 mod listing;
 mod protocol;
+#[cfg(windows)]
+mod residency;
 
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -59,7 +61,10 @@ fn extension_of(path: &Path) -> String {
 
 /// Resolves what the user asked to open into a document plus its folder
 /// siblings, and grants the protocol handler read access to all of them.
-#[tauri::command]
+///
+/// `async` keeps the folder scan off the main thread, which also has to answer
+/// the webview's requests.
+#[tauri::command(async)]
 fn open_document(path: String, app: tauri::AppHandle) -> Result<OpenedDocument, String> {
     let requested = PathBuf::from(&path);
 
@@ -88,7 +93,7 @@ fn open_document(path: String, app: tauri::AppHandle) -> Result<OpenedDocument, 
 
     let mut siblings = listing::scan(&folder);
     if siblings.is_empty() {
-        let fallback = DocInfo::new(&target, kind)
+        let fallback = DocInfo::new(&target, kind, std::fs::metadata(&target).ok())
             .ok_or_else(|| format!("Cannot read {}", target.display()))?;
         siblings.push(fallback);
     }
@@ -245,11 +250,19 @@ pub fn run() {
                 let _ = app.emit("previu:open-file", path.to_string_lossy().into_owned());
             }
 
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+            // The sign-in entry firing while Previu already runs asks for nothing.
+            if !argv.iter().any(|arg| arg == residency::BACKGROUND_ARG) {
+                residency::show_window(app);
             }
         }));
+
+        builder = builder.on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if residency::hide_instead_of_close(window) {
+                    api.prevent_close();
+                }
+            }
+        });
     }
 
     builder
@@ -278,13 +291,39 @@ pub fn run() {
             if let Some(path) = first_file_arg() {
                 app.state::<PendingOpen>().set(path);
             }
-            // An install that is already registered keeps its registry entries
-            // across updates, so renew them on launch: that is how a new
-            // release's file icons reach the shell without the user pressing
-            // "Set as default viewer" again.
-            if assoc::status().registered {
-                let _ = assoc::register();
+
+            #[cfg(windows)]
+            let visible = !std::env::args().any(|arg| arg == residency::BACKGROUND_ARG);
+            #[cfg(not(windows))]
+            let visible = true;
+
+            // Built here rather than by Tauri (`create: false` in the config),
+            // because a background start must never flash the window.
+            let config = app.config().app.windows[0].clone();
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .visible(visible)
+                .build()?;
+
+            // A missing tray icon only costs residency: closing then quits.
+            #[cfg(windows)]
+            if let Err(error) = residency::create_tray(app) {
+                eprintln!("no tray icon: {error}");
             }
+            #[cfg(windows)]
+            if !visible {
+                residency::release_memory_soon(app.handle());
+            }
+
+            // An install that is already registered keeps its registry entries
+            // across updates, so renew them when they were written by another
+            // version or location: that is how a new release's file icons reach
+            // the shell without the user pressing "Set as default viewer" again.
+            // Not on every launch, because it makes Explorer reload its icons.
+            std::thread::spawn(|| {
+                if assoc::is_stale() {
+                    let _ = assoc::register();
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())

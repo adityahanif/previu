@@ -1,12 +1,31 @@
-import { GlobalWorkerOptions, TextLayer, getDocument } from "pdfjs-dist";
+import {
+  GlobalWorkerOptions,
+  PDFDataRangeTransport,
+  PDFWorker,
+  TextLayer,
+  getDocument,
+} from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
-import { clamp, el } from "../dom";
+import { clamp, el, toast } from "../dom";
 import type { Doc } from "../types";
 import type { FindHit, FindResult, PdfLayer, Size } from "./types";
 
 GlobalWorkerOptions.workerSrc = workerUrl;
+
+/**
+ * A worker started ahead of the document that will use it, since starting one
+ * takes longer than reading a small PDF. Each document still gets its own, so a
+ * file that hangs its worker cannot hold up the next one.
+ */
+let spareWorker: PDFWorker | null = new PDFWorker();
+
+function takeWorker(): PDFWorker {
+  const worker = spareWorker ?? new PDFWorker();
+  spareWorker = null;
+  return worker;
+}
 
 /**
  * pdf.js resolves fonts, CMaps and its WASM decoders at render time. They are
@@ -14,6 +33,13 @@ GlobalWorkerOptions.workerSrc = workerUrl;
  * so the app never reaches for a CDN.
  */
 const ASSET_BASE = new URL("pdfjs/", document.baseURI).href;
+
+/**
+ * Size of the first read. A PDF that fits is loaded whole by that one request;
+ * a larger one is read in chunks, as its pages are asked for.
+ */
+const HEAD_BYTES = 2 * 1024 * 1024;
+const CHUNK_BYTES = 256 * 1024;
 
 /** Keeps the set of rasterized pages bounded on documents with hundreds of them. */
 const MAX_LIVE_PAGES = 24;
@@ -150,18 +176,106 @@ function rangeBetween(parts: TextPart[], start: number, end: number): Range | nu
   return range;
 }
 
+/** Reads `[begin, end)` of a file, along with the file's current length. */
+async function readRange(
+  url: string,
+  begin: number,
+  end: number,
+): Promise<{ bytes: Uint8Array; length: number }> {
+  const response = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` } });
+  if (!response.ok) throw new Error(`Cannot read the file (${response.status})`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  // Without a Content-Range the answer is the whole file.
+  const length = Number(response.headers.get("Content-Range")?.split("/")[1] ?? bytes.length);
+  return { bytes, length };
+}
+
+/**
+ * Feeds pdf.js the parts it asks for. Given a URL it would request the whole
+ * file first, and the host has to read all of it before it can answer.
+ */
+class FileRanges extends PDFDataRangeTransport {
+  #url: string;
+  #onError: (error: unknown) => void;
+
+  constructor(
+    url: string,
+    length: number,
+    head: Uint8Array,
+    onError: (error: unknown) => void,
+  ) {
+    super(length, head);
+    this.#url = url;
+    this.#onError = onError;
+  }
+
+  override requestDataRange(begin: number, end: number): void {
+    readRange(this.#url, begin, end)
+      .then(({ bytes, length }) => {
+        // Chunks of two different versions of a file do not make a document.
+        if (length !== this.length || bytes.length !== end - begin) {
+          throw new Error("The file changed while it was open. Open it again.");
+        }
+        this.onDataRange(begin, bytes);
+      })
+      .catch(this.#onError);
+  }
+}
+
 export async function createPdfLayer(doc: Doc, stage: HTMLElement): Promise<PdfLayer> {
+  const head = await readRange(doc.url, 0, HEAD_BYTES);
+
+  let destroyed = false;
+  let loaded = false;
+  let failed = false;
+  let rejectLoad: (error: unknown) => void = () => {};
+  const readError = new Promise<never>((_, reject) => {
+    rejectLoad = reject;
+  });
+  const onReadError = (error: unknown) => {
+    if (destroyed || failed) return;
+    failed = true;
+    // Until the document is up, the caller is the one to report the failure.
+    if (!loaded) rejectLoad(error);
+    else toast(error instanceof Error ? error.message : String(error), "error");
+  };
+
+  const worker = takeWorker();
   const loadingTask = getDocument({
-    url: doc.url,
+    ...(head.bytes.length === head.length
+      ? { data: head.bytes }
+      : { range: new FileRanges(doc.url, head.length, head.bytes, onReadError) }),
+    worker,
+    rangeChunkSize: CHUNK_BYTES,
+    disableAutoFetch: true,
+    disableStream: true,
     wasmUrl: `${ASSET_BASE}wasm/`,
     cMapUrl: `${ASSET_BASE}cmaps/`,
     cMapPacked: true,
     standardFontDataUrl: `${ASSET_BASE}standard_fonts/`,
     iccUrl: `${ASSET_BASE}iccs/`,
   });
-  const pdf: PDFDocumentProxy = await loadingTask.promise;
 
-  const firstPage = await pdf.getPage(1);
+  function release(): void {
+    destroyed = true;
+    void loadingTask
+      .destroy()
+      .catch(() => {})
+      .finally(() => worker.destroy());
+    spareWorker ??= new PDFWorker();
+  }
+
+  let pdf: PDFDocumentProxy;
+  let firstPage: PDFPageProxy;
+  try {
+    // pdf.js waits forever for a chunk that failed to arrive, hence the race.
+    pdf = await Promise.race([loadingTask.promise, readError]);
+    firstPage = await Promise.race([pdf.getPage(1), readError]);
+    loaded = true;
+  } catch (error) {
+    release();
+    throw error;
+  }
   const firstViewport = firstPage.getViewport({ scale: 1 });
   const base: Size = { width: firstViewport.width, height: firstViewport.height };
 
@@ -191,7 +305,6 @@ export async function createPdfLayer(doc: Doc, stage: HTMLElement): Promise<PdfL
   /** Bumped on every zoom change so in-flight renders can tell they are stale. */
   let generation = 0;
   let page = 1;
-  let destroyed = false;
 
   const pageListeners = new Set<(page: number) => void>();
 
@@ -643,7 +756,6 @@ export async function createPdfLayer(doc: Doc, stage: HTMLElement): Promise<PdfL
     },
 
     destroy(): void {
-      destroyed = true;
       generation += 1;
       observer.disconnect();
       stage.removeEventListener("scroll", onScroll);
@@ -653,7 +765,7 @@ export async function createPdfLayer(doc: Doc, stage: HTMLElement): Promise<PdfL
         dropCanvas(index);
         dropText(index);
       }
-      void loadingTask.destroy();
+      release();
     },
   };
 }

@@ -242,7 +242,11 @@ export function createSidebar(actions: SidebarActions): Sidebar {
     update(state) {
       lastState = state;
       element.hidden = !state.open;
-      if (!state.open) return;
+      if (!state.open) {
+        // Thumbnails of a closed document would keep all of it in memory.
+        if (built && built.pdf !== state.pdf) clearThumbnails();
+        return;
+      }
 
       const showPages = state.doc?.kind === "pdf" && state.tab === "pages";
       pagesTab.classList.toggle("is-active", showPages);
