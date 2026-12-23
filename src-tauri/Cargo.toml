@@ -36,6 +36,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = ["Win32_UI_Shell"] }

@@ -40,6 +40,8 @@ export class Viewer {
     tries: number;
   } | null = null;
   #anchorFrame = 0;
+  /** Bumped by every open and close, so a slow load can tell it was overtaken. */
+  #generation = 0;
 
   constructor(stage: HTMLElement, host: HTMLElement) {
     this.#stage = stage;
@@ -59,8 +61,10 @@ export class Viewer {
     return Boolean(this.#layer?.setRotation);
   }
 
-  async open(doc: Doc): Promise<void> {
+  /** Resolves to false when another open or a close overtook this one. */
+  async open(doc: Doc): Promise<boolean> {
     this.close();
+    const generation = this.#generation;
 
     let layer: Layer;
     if (doc.kind === "pdf") {
@@ -72,10 +76,16 @@ export class Viewer {
       layer = await createImageLayer(doc);
     }
 
+    if (generation !== this.#generation) {
+      layer.destroy();
+      return false;
+    }
+
     this.#layer = layer;
     this.#zoom = 1;
     if (doc.kind === "pdf") this.#pdf = layer as PdfLayer;
     this.#host.replaceChildren(layer.element);
+    return true;
   }
 
   watchPageChanges(listener: (page: number) => void): void {
@@ -175,6 +185,7 @@ export class Viewer {
   }
 
   close(): void {
+    this.#generation += 1;
     this.#unwatchPages?.();
     this.#unwatchPages = null;
     if (this.#anchorFrame) cancelAnimationFrame(this.#anchorFrame);

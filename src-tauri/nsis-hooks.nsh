@@ -34,6 +34,9 @@
   DeleteRegKey   HKCU "Software\Classes\Applications\Previu.exe"
   DeleteRegKey   HKCU "Software\Previu\Capabilities"
   DeleteRegValue HKCU "Software\RegisteredApplications" "Previu"
+
+  ; "Start with Windows" from the tray menu (src/residency.rs).
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Previu"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

@@ -2,6 +2,7 @@
 //! walks through the siblings of the document you opened.
 
 use std::cmp::Ordering;
+use std::fs::Metadata;
 use std::path::Path;
 
 use serde::Serialize;
@@ -51,15 +52,12 @@ pub struct DocInfo {
 }
 
 impl DocInfo {
-    pub fn new(path: &Path, kind: Kind) -> Option<Self> {
+    pub fn new(path: &Path, kind: Kind, metadata: Option<Metadata>) -> Option<Self> {
         let name = path.file_name()?.to_string_lossy().into_owned();
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        // One stat call answers both: the listing shows sizes and lets the
-        // sidebar sort by date.
-        let metadata = std::fs::metadata(path).ok();
         let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
         let modified = metadata
             .and_then(|m| m.modified().ok())
@@ -141,7 +139,9 @@ pub fn scan(dir: &Path) -> Vec<DocInfo> {
             let path = entry.path();
             let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
             let kind = kind_of(&ext)?;
-            DocInfo::new(&path, kind)
+            // On Windows this comes with the directory listing. `fs::metadata`
+            // would open every file instead, which antivirus makes slow.
+            DocInfo::new(&path, kind, entry.metadata().ok())
         })
         .collect();
 
