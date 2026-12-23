@@ -41,7 +41,7 @@ use `⋯ › Set as default viewer…` and confirm the choice in Settings.
 ## Running in the background
 
 Closing the window hides it and lets go of the document; Previu keeps running
-behind its tray icon. Right-click the icon to quit, to turn that off (`Keep
+behind its tray icon, on roughly 100 MB of memory. Right-click the icon to quit, to turn that off (`Keep
 running when closed`), or to have it ready from sign-in (`Start with Windows`,
 off by default).
 

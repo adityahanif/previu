@@ -309,6 +309,10 @@ pub fn run() {
             if let Err(error) = residency::create_tray(app) {
                 eprintln!("no tray icon: {error}");
             }
+            #[cfg(windows)]
+            if !visible {
+                residency::release_memory_soon(app.handle());
+            }
 
             // An install that is already registered keeps its registry entries
             // across updates, so renew them when they were written by another

@@ -5,14 +5,26 @@
 //! single-instance plugin forwards every later one to this process. The tray
 //! icon is what makes the hidden process visible, and holds its off switch.
 
+use std::time::Duration;
+
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Emitter, Manager, Window};
+use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, Window};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+};
+use windows_core::Interface;
 use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
 /// Launch argument for a start without a window, used by the sign-in entry.
 pub const BACKGROUND_ARG: &str = "--background";
+
+/// How long the window stays hidden before WebView2 gives memory back. Long
+/// enough for the frontend to have let go of the document, and for closing one
+/// file to open the next to cost nothing.
+const RELEASE_DELAY: Duration = Duration::from_secs(5);
 
 const TRAY_ID: &str = "main";
 const APP_KEY: &str = "Software\\Previu";
@@ -50,8 +62,45 @@ fn set_starts_with_windows(on: bool) -> std::io::Result<()> {
     }
 }
 
+/// Runtimes without this setting just keep their memory.
+fn set_low_memory(window: &WebviewWindow, low: bool) {
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = window.with_webview(move |platform| {
+        let _ = unsafe {
+            platform
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| core.cast::<ICoreWebView2_19>())
+                .and_then(|core| core.SetMemoryUsageTargetLevel(level))
+        };
+    });
+}
+
+/// Has WebView2 give back what it can, unless the window is shown again first.
+pub fn release_memory_soon(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(RELEASE_DELAY);
+        let handle = app.clone();
+        // On the main thread, where the window is also shown, so that it cannot
+        // appear between the check and the request.
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = handle.get_webview_window("main") {
+                if !window.is_visible().unwrap_or(true) {
+                    set_low_memory(&window, true);
+                }
+            }
+        });
+    });
+}
+
 pub fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        set_low_memory(&window, false);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -68,6 +117,7 @@ pub fn hide_instead_of_close(window: &Window) -> bool {
     }
     // The frontend lets go of the document, so nothing of it stays in memory.
     let _ = app.emit("previu:hidden", ());
+    release_memory_soon(app);
     true
 }
 
